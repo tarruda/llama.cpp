@@ -40,6 +40,11 @@ struct llama_cparams {
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
+    bool fused_dsv4_compress;
+    bool fused_dsv4_top_k_mask;
+    bool auto_fdsv4_aux;
+    bool fused_dsv4_sparse;
+    bool auto_fdsv4_sparse;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
@@ -50,6 +55,8 @@ struct llama_cparams {
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
+    bool fused_qsa_attn;
+    bool auto_fqsa_attn;
     bool no_perf;
     bool op_offload;
     bool kv_unified;

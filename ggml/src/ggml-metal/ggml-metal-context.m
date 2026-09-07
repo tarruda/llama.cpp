@@ -471,6 +471,39 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+static bool ggml_metal_graph_is_short_dsv4_decode(const struct ggml_cgraph * gf) {
+#if TARGET_OS_OSX
+    bool single_token = false;
+    bool has_attn = false;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * node = gf->nodes[i];
+        switch (node->op) {
+            case GGML_OP_DSV4_HC_SPLIT:
+                if (node->ne[1] != 1) {
+                    return false;
+                }
+                single_token = true;
+                break;
+            case GGML_OP_FLASH_ATTN_EXT:
+                // A short decode fits the raw and compressed keys in two 256-row cache pages.
+                if (!single_token || node->src[0]->ne[1] != 1 || node->src[1]->ne[1] > 512) {
+                    return false;
+                }
+                has_attn = true;
+                break;
+            case GGML_OP_DSV4_SPARSE_PACK:
+                return false;
+            default:
+                break;
+        }
+    }
+    return has_attn;
+#else
+    GGML_UNUSED(gf);
+    return false;
+#endif
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -480,9 +513,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     if (gf->n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
     }
-
-    // number of nodes encoded by the main thread (empirically determined)
-    const int n_main = MAX(64, 0.1*gf->n_nodes);
 
     // number of threads in addition to the main thread
     const int n_cb = ctx->n_cb;
@@ -499,24 +529,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     @autoreleasepool {
         ctx->gf = gf;
-
-        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
-        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
-        // into and the encoders fuse the same nodes as with a single command buffer
-        {
-            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
-            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
-
-            int i = 0;
-            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
-                while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
-                }
-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
-            }
-            ctx->cb_start[n_cb] = gf->n_nodes;
-        }
 
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;
@@ -566,33 +578,29 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
-        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture &&
+            !(gf->n_nodes > 256 && ggml_metal_graph_is_short_dsv4_decode(gf))) {
             const int n_nodes_chunk = 256;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
-                // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
-                int i1 = i0;
-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-                    i1 += ggml_metal_fusion_max(gf, i1);
+                // Let the encoder finish a fusion that starts at the last node of this chunk.
+                const int i1 = MIN(i0 + n_nodes_chunk, gf->n_nodes);
+                int limit = i1;
+                for (int n = 1; limit < gf->n_nodes && n < GGML_METAL_FUSION_MAX; ++limit) {
+                    const struct ggml_tensor * node = gf->nodes[limit];
+                    if (!ggml_op_is_empty(node->op) && !ggml_is_empty(node)) {
+                        ++n;
+                    }
                 }
-                i1 = MIN(i1, gf->n_nodes);
 
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
                 [cmd_buf retain];
                 [cmd_buf enqueue];
 
-                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, limit,
                         ctx->use_concurrency, false, ctx->debug_graph);
 
-                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
-                    const int res = ggml_metal_op_encode(ctx_op, idx);
-                    if (res == 0) {
-                        break;
-                    }
-
-                    idx += res - 1;
-                }
-
+                i0 = ggml_metal_op_encode_range(ctx_op, i1);
                 ggml_metal_op_free(ctx_op);
 
                 [cmd_buf commit];
@@ -601,11 +609,27 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
 
                 ctx->cmd_buf_last = cmd_buf;
-
-                i0 = i1;
             }
 
             return GGML_STATUS_SUCCESS;
+        }
+
+        // The main thread encodes [0, cb_start[0]). Move each boundary to the end of its fusion group.
+        {
+            const float main_fraction = gf->n_nodes > 3000 ? 0.125f : 0.1f;
+            const int n_main   = MAX(64, main_fraction*gf->n_nodes);
+            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
+            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+
+            int i = 0;
+            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+                while (i < target) {
+                    i += ggml_metal_fusion_max(gf, i);
+                }
+                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+            }
+            ctx->cb_start[n_cb] = gf->n_nodes;
         }
 
         // the main thread commits the first few commands immediately
@@ -816,15 +840,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->capture_compute == 0,
             ctx->debug_graph);
 
-        for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
-            const int res = ggml_metal_op_encode(ctx_op, idx);
-            if (res == 0) {
-                break;
-            }
-
-            idx += res - 1;
-        }
-
+        ggml_metal_op_encode_range(ctx_op, idx_end);
         ggml_metal_op_free(ctx_op);
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {

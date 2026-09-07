@@ -50,11 +50,15 @@ enum llm_graph_type {
 enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN,
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    LLM_FUSED_OP_DSV4_COMPRESS,
+    LLM_FUSED_OP_DSV4_TOP_K_MASK,
+    LLM_FUSED_OP_DSV4_SPARSE_PACK,
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_QSA_ATTN,
 };
 
 enum llm_ffn_op_type : int {
@@ -1237,6 +1241,9 @@ struct llm_graph_context {
     // keep both individual values and Q8 activation block sums within F16 range
     llm_graph_amax_src1 build_amax_src1_f16(
               ggml_tensor * cur) const;
+
+    // Mean over the hyper-connection streams [n_embd, hc, n_tokens] -> [n_embd, n_tokens].
+    ggml_tensor * build_hc_mean(ggml_tensor * x) const;
 
     ggml_tensor * build_norm(
              ggml_tensor * cur,

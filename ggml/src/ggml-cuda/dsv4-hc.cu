@@ -191,16 +191,18 @@ static __global__ void dsv4_hc_post(
         p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
     }
 
-    float sum = ggml_cuda_cast<float>(x[i0*sx0 + it*sx1]) * p;
+    volatile float sum = 0.0f;
     if constexpr (has_comb) {
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
-            sum += ggml_cuda_cast<float>(residual[i0*sr0 + isrc*sr1 + it*sr2]) * ggml_cuda_cast<float>(comb[idst*sc0 + isrc*sc1 + it*sc2]);
+            volatile float product = ggml_cuda_cast<float>(residual[i0*sr0 + isrc*sr1 + it*sr2]) * ggml_cuda_cast<float>(comb[idst*sc0 + isrc*sc1 + it*sc2]);
+            sum = isrc == 0 ? product : sum + product;
         }
     } else {
-        sum += ggml_cuda_cast<float>(residual[i0*sr0 + idst*sr1 + it*sr2]);
+        sum = ggml_cuda_cast<float>(residual[i0*sr0 + idst*sr1 + it*sr2]);
     }
+    volatile float product = ggml_cuda_cast<float>(x[i0*sx0 + it*sx1]) * p;
 
-    dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
+    dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(product + sum);
 }
 
 // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out

@@ -1355,9 +1355,6 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * weights,
                 int il) const;
 
-        // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
-        ggml_tensor * build_hc_mean(ggml_tensor * x) const;
-
         // all outputs of the hc mix builders:
         //   build_hc_pre   - cur is the collapsed input, post / comb feed build_hc_post
         //   build_hc_mixes - pre is the pre weights, post / comb feed build_hc_post
@@ -1391,10 +1388,6 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * x,
                 ggml_tensor * residual,
                 ggml_tensor * post,
-                ggml_tensor * comb,
-                int il) const;
-
-        ggml_tensor * build_hc_sinkhorn(
                 ggml_tensor * comb,
                 int il) const;
 
@@ -3205,16 +3198,17 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
                     ggml_tensor * sel_rows,
-                        int64_t   n_sel,
+  const llm_graph_input_kpool * inp_kpool,
                           float   kq_scale,
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        // QSA: the additive mask of the top blocks and the tail.
         // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
         // and each token's mask over its group's list [n_res, n_groups*n_group], the last group padded with -inf rows
+        // Indexed Metal attention takes a list and mask per token and cache stream.
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
@@ -3502,9 +3496,6 @@ struct llama_model_glm5_next : public llama_model_base {
                 ggml_tensor * x,
                 ggml_tensor * weights,
                 int il) const;
-
-        // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
-        ggml_tensor * build_hc_mean(ggml_tensor * x) const;
 
         // all outputs of the hc mix builder: cur is the collapsed input, post / comb feed build_hc_post
         struct hc_pre {

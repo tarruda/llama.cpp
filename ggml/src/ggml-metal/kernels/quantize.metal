@@ -165,6 +165,17 @@ template [[host_name("kernel_cpy_f16_f8_e4m3")]]  kernel cpy_t_f8_e4m3_t kernel_
 template [[host_name("kernel_cpy_bf16_f8_e4m3")]] kernel cpy_t_f8_e4m3_t kernel_cpy_t_f8_e4m3<bfloat>;
 #endif
 
+kernel void kernel_cpy_f32_f32_contiguous(
+        constant ggml_metal_kargs_cpy & args,
+        device const packed_float4 * src0,
+        device       packed_float4 * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    const uint64_t n4 = (uint64_t) args.ne00*args.ne01*args.ne02*args.ne03/4;
+    if (tpig < n4) {
+        dst[tpig] = src0[tpig];
+    }
+}
+
 template<short QK,
          typename block_q,
          void (*quantize_func)(device const float *, device block_q &)>
